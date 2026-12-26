@@ -1,0 +1,183 @@
+const express = require('express');
+const fs = require('fs-extra');
+const path = require('path');
+let router = express.Router();
+const pino = require("pino");
+const { Boom } = require("@hapi/boom");
+const BOT_NAME = process.env.BOT_NAME || "Mon General Bot";
+const MESSAGE = process.env.MESSAGE || `*SESSION GÉNÉRÉE AVEC SUCCÈS* ✅\n\n*${BOT_NAME} est maintenant prêt à l'emploi !*`;
+
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    delay,
+    makeCacheableSignalKeyStore,
+    Browsers,
+    DisconnectReason,
+    fetchLatestBaileysVersion
+} = require("@whiskeysockets/baileys");
+
+router.get('/', async (req, res) => {
+    let num = req.query.number;
+    if (!num) {
+        return res.status(400).send({ error: "Le numéro de téléphone est requis." });
+    }
+
+    num = num.replace(/[^0-9]/g, '').trim();
+    if (!num || num.length < 8) {
+        return res.status(400).send({ error: "Format de numéro de téléphone invalide." });
+    }
+
+    console.log(`📱 [Pairing] Request received for phone number: ${num}`);
+
+    // Set global flag to prevent index.js from restarting startBot while pairing is active
+    global.isPairing = true;
+
+    // Terminate any unauthenticated QR socket running in index.js to prevent conflict
+    if (global.sock) {
+        console.log("🛑 [Pairing] Closing background QR socket in index.js to prevent pairing conflicts...");
+        try {
+            global.sock.ev.removeAllListeners("connection.update");
+            global.sock.ev.removeAllListeners("creds.update");
+            global.sock.ws?.close();
+            global.sock.end();
+        } catch (e) {}
+        global.sock = null;
+    }
+
+    const tempAuthFolder = path.join(__dirname, 'auth_info_baileys');
+
+    // Clean temp auth folder before starting a new pairing request
+    try {
+        await fs.emptyDir(tempAuthFolder);
+    } catch (e) {}
+
+    try {
+        const { state, saveCreds } = await useMultiFileAuthState(tempAuthFolder);
+        const logger = pino({ level: "fatal" });
+
+        let version;
+        try {
+            const fetchResult = await fetchLatestBaileysVersion();
+            version = fetchResult.version;
+            console.log(`📦 [Pairing] Using fetched WA version: ${version}`);
+        } catch (e) {
+            version = [2, 3000, 1043857760];
+            console.log(`⚠️ [Pairing] Version fetch failed, using fallback: ${version}`);
+        }
+
+        let Smd = makeWASocket({
+            version,
+            auth: {
+                creds: state.creds,
+                keys: makeCacheableSignalKeyStore(state.keys, logger),
+            },
+            printQRInTerminal: false,
+            logger: logger,
+            browser: ["Ubuntu", "Chrome", "20.0.04"],
+            connectTimeoutMs: 180000,
+            defaultQueryTimeoutMs: 0,
+            keepAliveIntervalMs: 10000,
+            qrTimeout: 180000,
+            syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
+            shouldIgnoreJid: (jid) => jid?.includes('@newsletter') || jid === 'status@broadcast'
+        });
+
+        if (!Smd.authState.creds.registered) {
+            await delay(1500);
+            console.log(`⏳ [Pairing] Requesting pairing code from WhatsApp servers for ${num}...`);
+            const rawCode = await Smd.requestPairingCode(num);
+            const code = rawCode?.match(/.{1,4}/g)?.join("-") || rawCode;
+            console.log(`✅ [Pairing] Pairing code generated successfully: ${code}`);
+            if (!res.headersSent) {
+                res.send({ code });
+            }
+        }
+
+        let isSaved = false;
+        const saveAndExit = async (source) => {
+            if (isSaved) return;
+            isSaved = true;
+            console.log(`🎉 [Pairing] Session established via ${source}! Saving session...`);
+            try {
+                await delay(4500);
+
+                const sessionFolder = path.join(__dirname, 'session');
+                await fs.ensureDir(sessionFolder);
+
+                const tempCreds = path.join(tempAuthFolder, 'creds.json');
+                if (fs.existsSync(tempCreds)) {
+                    await fs.copy(tempCreds, path.join(sessionFolder, 'creds.json'));
+                    await fs.copy(tempCreds, path.join(__dirname, 'creds.json'));
+                }
+
+                await fs.copy(tempAuthFolder, sessionFolder);
+                console.log("✅ [Pairing] Session sauvegardée to ./session folder!");
+
+                try {
+                    if (Smd.user?.id) {
+                        await Smd.sendMessage(Smd.user.id, { text: MESSAGE });
+                    }
+                } catch (e) {}
+
+                await delay(1000);
+                try { await fs.emptyDir(tempAuthFolder); } catch (e) {}
+                try { Smd.ws.close(); } catch (e) {}
+
+                setTimeout(() => {
+                    console.log("🔄 Process restarting to launch main bot with saved session...");
+                    process.exit(0);
+                }, 1000);
+            } catch (e) {
+                console.error("❌ Erreur during session saving: ", e);
+            }
+        };
+
+        Smd.ev.on('creds.update', async (update) => {
+            await saveCreds(update);
+            console.log("💾 [Pairing] Credentials updated!");
+
+            if (state.creds.me?.id) {
+                console.log(`🆔 [Pairing] Authenticated User ID acquired: ${state.creds.me.id}`);
+            }
+        });
+
+        Smd.ev.on("connection.update", async (s) => {
+            const { connection, lastDisconnect, isNewLogin } = s;
+
+            if (connection) {
+                console.log(`📡 [Pairing Socket Status]: ${connection}`);
+            }
+
+            if (isNewLogin || connection === "open") {
+                console.log("🎉 [Pairing] Success signal received (isNewLogin / open)!");
+                await saveAndExit("isNewLogin / open");
+            }
+
+            if (connection === "close") {
+                let reason = new Boom(lastDisconnect?.error)?.output.statusCode;
+                let errMsg = lastDisconnect?.error?.message || 'Erreur inconnue';
+                console.log(`❌ [Pairing Socket] Connection closed. Reason: ${reason} (${errMsg})`);
+                
+                // When pairing completes, WhatsApp closes socket to demand a login reconnect
+                if (state.creds.me?.id) {
+                    console.log("✅ [Pairing] Valid credentials present upon socket closure. Saving session...");
+                    await saveAndExit("connection close with valid credentials");
+                } else if (reason !== DisconnectReason.loggedOut) {
+                    global.isPairing = false;
+                }
+            }
+        });
+
+    } catch (err) {
+        console.error("❌ Erreur generating pairing code: ", err);
+        global.isPairing = false;
+        try { await fs.emptyDir(tempAuthFolder); } catch (e) {}
+        if (!res.headersSent) {
+            res.status(500).send({ error: "Échec de generate pairing code. Please try again." });
+        }
+    }
+});
+
+module.exports = router;

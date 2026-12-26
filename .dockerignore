@@ -1,0 +1,16 @@
+node_modules
+.git
+.env
+session
+auth_info
+bot.db
+*.log
+temp
+temp_audio
+cookies.txt
+*.cookies.txt
+test-*.js
+simulate-commands.js
+simulation_test.js
+scratch_test_groq.js
+psychobot-v2-log-export-*.json
