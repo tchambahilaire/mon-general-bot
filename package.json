@@ -14,7 +14,7 @@
     "restart:pm2": "pm2 restart mon-general-bot",
     "reload:pm2": "pm2 reload mon-general-bot",
     "dev": "nodemon index.js",
-    "check": "node --check index.js && node --check pair.js && node --check database.js && node --check logger.js && for f in commands/*.js; do node --check \"$f\"; done",
+    "check": "node --check index.js && node --check auth.js && node --check pair.js && node --check database.js && node --check logger.js && node --check src/lib/waVersion.js && for f in commands/*.js; do node --check \"$f\"; done",
     "lint": "npm run check",
     "docker:up": "docker compose up -d --build",
     "docker:down": "docker compose down"

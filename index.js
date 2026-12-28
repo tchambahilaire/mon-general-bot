@@ -19,6 +19,7 @@ require('dotenv').config();
 const Groq = require("groq-sdk");
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 const { convertToOpus } = require('./src/lib/audioHelper');
+const viewOnce = require('./src/lib/viewOnce');
 
 
 async function getAIResponse(prompt, systemPrompt = null) {
@@ -54,12 +55,22 @@ const PORT = process.env.PORT || 10000;
 const AUTH_FOLDER = path.join(__dirname, "session");
 const PREFIX = process.env.BOT_PREFIX || "!";
 const BOT_NAME = process.env.BOT_NAME || "Mon General Bot";
-const OWNER_PN = process.env.OWNER_NUMBER || "";
-const OWNER_LIDS = process.env.OWNER_IDS ? process.env.OWNER_IDS.split(",").map(id => id.trim()).filter(Boolean) : [];
+const OWNER_PN = (process.env.OWNER_NUMBER || "").replace(/[^0-9]/g, "");
+const OWNER_LIDS = process.env.OWNER_IDS
+    ? process.env.OWNER_IDS.split(",").map(id => id.trim().toLowerCase()).filter(Boolean)
+    : [];
+// Liste optionnelle de JIDs autorisés à interagir avec le bot (ex: 237xxxxxxx@s.whatsapp.net)
+const ALLOWED_CHATS = process.env.ALLOWED_CHATS
+    ? process.env.ALLOWED_CHATS.split(",").map(j => j.trim().toLowerCase()).filter(Boolean)
+    : [];
 const isOwner = (jid) => {
     if (typeof jid !== 'string') return false;
-    const clean = jid.split(':')[0].split('@')[0];
+    const clean = jid.split(':')[0].split('@')[0].toLowerCase();
     return (OWNER_PN && clean === OWNER_PN) || OWNER_LIDS.includes(clean);
+};
+const isChatAllowed = (jid) => {
+    if (!jid || ALLOWED_CHATS.length === 0) return true;
+    return ALLOWED_CHATS.includes(jid.toLowerCase()) || ALLOWED_CHATS.includes(cleanJid(jid).toLowerCase());
 };
 const cleanJid = (jid) => jid ? jid.split(':')[0].split('@')[0] : "";
 const startTime = new Date();
@@ -231,9 +242,32 @@ const app = express();
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
 
+const { createWebAuth } = require('./auth');
+const webAuth = createWebAuth(app);
+
 const __path = process.cwd();
 
-// --- Routes (Public Access) ---
+// Healthcheck public (nécessaire pour Render / Docker, aucune donnée sensible)
+app.get('/health', (req, res) => {
+    const mem = process.memoryUsage();
+    res.status(200).json({
+        ok: true,
+        service: BOT_NAME,
+        status: sock?.user ? 'connected' : 'offline',
+        uptime: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString(),
+        mode: botMode,
+        commands: commands.size,
+        memoryMB: {
+            rss: Math.round(mem.rss / 1024 / 1024),
+            heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
+        },
+    });
+});
+
+// --- Routes protégées (propriétaire uniquement) ---
+app.use(webAuth.requireWebAuth);
+
 app.use('/code', require('./pair'));
 
 app.get('/', (req, res) => {
@@ -269,23 +303,6 @@ app.get('/dashboard', (req, res) => {
     </div></body></html>`);
 });
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-    const mem = process.memoryUsage();
-    res.status(200).json({
-        ok: true,
-        service: BOT_NAME,
-        status: sock?.user ? 'connected' : 'offline',
-        uptime: Math.floor(process.uptime()),
-        timestamp: new Date().toISOString(),
-        mode: botMode,
-        commands: commands.size,
-        memoryMB: {
-            rss: Math.round(mem.rss / 1024 / 1024),
-            heapUsed: Math.round(mem.heapUsed / 1024 / 1024),
-        },
-    });
-});
 app.get('/ping', (req, res) => res.status(200).json({
     status: 'alive',
     uptime: process.uptime(),
@@ -295,7 +312,14 @@ app.get('/ping', (req, res) => res.status(200).json({
 }));
 
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+    server,
+    verifyClient: (info, done) => {
+        if (webAuth.isAuthorizedUpgrade(info.req)) return done(true);
+        console.warn(`⚠️ [WS] Connexion refusée depuis ${info.req.socket?.remoteAddress}`);
+        return done(false, 401, 'Unauthorized');
+    },
+});
 
 // Broadcast function for WS
 const broadcast = (data) => {
@@ -369,21 +393,8 @@ async function startBot() {
     const logger = pino({ level: 'info' });
 
     console.log(chalk.gray("🌐 Récupération de la version WhatsApp Web..."));
-    // Fetch version with a strict 10s timeout to avoid hanging indefinitely
-    let version;
-    try {
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 10000));
-        const fetchResult = await Promise.race([
-            fetchLatestBaileysVersion(),
-            timeoutPromise
-        ]);
-        version = fetchResult.version;
-    } catch (e) {
-        console.log(chalk.yellow("⚠️ Timeout version, utilisation du fallback."));
-        version = [2, 3000, 1043857760];
-    }
-
-    console.log(chalk.gray(`📦 Version Baileys: ${version}`));
+    const { getWaVersion } = require('./src/lib/waVersion');
+    const version = await getWaVersion((m) => console.log(chalk.gray(m)));
 
     sock = makeWASocket({
         version,
@@ -457,13 +468,18 @@ async function startBot() {
             broadcast({ type: 'status', message: `Disconnected: ${reason || 'Erreur'}` });
             isStarting = false;
 
-            if (reason === DisconnectReason.loggedOut) {
-                console.log(chalk.red("🛑 Logged Out. Clearing session."));
+            if (reason === DisconnectReason.loggedOut || reason === 401 || reason === 405) {
+                console.log(chalk.red("🛑 Session WhatsApp invalide ou déconnectée (405/401). Nettoyage pour un nouvel appairage..."));
+                try { sock.end(); } catch (_) {}
                 fs.rmSync(AUTH_FOLDER, { recursive: true, force: true });
-                process.exit(0);
-            } else if (reason === DisconnectReason.connectionReplaced || reason === 440 || reason === 405) {
-                console.log(chalk.red("⚠️ Session Conflict. Restarting..."));
-                sock.end();
+                if (process.env.SESSION_DATA) {
+                    console.log(chalk.yellow("⚠️ SESSION_DATA est définie dans .env / Render : supprime-la ou régénère-la, sinon l'ancienne session sera restaurée."));
+                }
+                console.log(chalk.cyan("👉 Ouvre /qr (ou /pair) après le redémarrage et reconnecte ton WhatsApp."));
+                process.exit(1);
+            } else if (reason === DisconnectReason.connectionReplaced || reason === 440) {
+                console.log(chalk.red("⚠️ Session Conflict (une autre instance utilise la même session). Restarting..."));
+                try { sock.end(); } catch (_) {}
                 process.exit(1);
             } else {
                 if (global.isPairing) {
@@ -485,7 +501,9 @@ async function startBot() {
             console.log(chalk.cyan(`🤖 Bot Name: ${sock.user.name || BOT_NAME}`));
             console.log(chalk.cyan(`🆔 Bot JID : ${sock.user.id}`));
             if (sock.user.lid) console.log(chalk.cyan(`🆔 Bot LID : ${sock.user.lid}`));
-            console.log(chalk.cyan(`👑 Owner   : ${OWNER_PN}\n`));
+            console.log(chalk.cyan(`👑 Owner   : ${OWNER_PN}`));
+            console.log(chalk.cyan(`🔐 Mode    : ${botMode}${ALLOWED_CHATS.length ? ' | ALLOWED_CHATS actif' : ''}\n`));
+            if (!OWNER_PN) console.error(chalk.red('⚠️ OWNER_NUMBER non configuré : aucune commande owner ne sera reconnue.'));
 
             const user = sock.user.id.split(':')[0];
             broadcast({ type: 'connected', user });
@@ -569,6 +587,26 @@ async function startBot() {
         const msgSenderClean = msgSender.split(':')[0].split('@')[0];
         const isFromOwner = msg.key.fromMe || isOwner(msgSender);
 
+        // Filtre WhatsApp : si ALLOWED_CHATS est défini, ignorer tout autre chat/expéditeur
+        if (!isChatAllowed(remoteJid) && !isChatAllowed(msgSender)) {
+            return;
+        }
+
+        // Cache all messages (Antidelete + ViewOnce extraction) avant tout retour anticipé
+        if (!msg.message.protocolMessage) {
+            antideletePool.set(msgId, msg);
+            if (antideletePool.size > 2000) {
+                const firstKey = antideletePool.keys().next().value;
+                antideletePool.delete(firstKey);
+            }
+
+            if (viewOnce.isViewOnceMessage(msg.message)) {
+                console.log(chalk.cyan(`[Cache] Caching ViewOnce message: ${msgId}`));
+                messageCache.set(msgId, msg);
+                setTimeout(() => messageCache.delete(msgId), 24 * 60 * 60 * 1000); // 24h cache
+            }
+        }
+
         if (isFromOwner) {
             lastOwnerActionTime = Date.now();
         }
@@ -585,81 +623,41 @@ async function startBot() {
         const quotedMsg = ctxInfo?.quotedMessage;
 
         // --- UNIVERSAL INCOGNITO EXTRACTION (VIEW ONCE) ---
-        // Trigger: Owner REPLIES to a ViewOnce message
-        // Text extraction
+        // Trigger: Owner REPLIES to a ViewOnce message (dot or emoji)
         const text = msg.message?.conversation ||
             msg.message?.extendedTextMessage?.text ||
             msg.message?.imageMessage?.caption ||
             msg.message?.videoMessage?.caption || "";
 
-        // Trigger: Owner REPLIES to a ViewOnce message with specific keys (dot or emoji)
         const isEmoji = /(\u00a9|\u00ae|[\u2000-\u3300]|\ud83c[\ud000-\udfff]|\ud83d[\ud000-\udfff]|\ud83e[\ud000-\udfff])/.test(text);
         const isTrigger = text.trim().startsWith('.') || isEmoji;
 
         if (quotedMsg && isFromOwner && isTrigger) {
-            let qContent = quotedMsg;
-            // 1. Peel Ephemeral
-            if (qContent.ephemeralMessage) qContent = qContent.ephemeralMessage.message;
+            try {
+                const result = await viewOnce.extractViewOnceMedia({
+                    sock,
+                    quotedMessage: quotedMsg,
+                    stanzaId: ctxInfo?.stanzaId,
+                    messageCache,
+                    antideletePool,
+                    strictViewOnce: true,
+                });
 
-            // 2. Identify ViewOnce (Direct Stub)
-            const isVOStub = qContent.viewOnceMessage || qContent.viewOnceMessageV2 || qContent.viewOnceMessageV2Extension;
+                if (result.ok) {
+                    const sourceMsg = result.source?.message || result.source;
+                    const pushNameStr = result.source?.pushName || sourceMsg?.pushName || msg.pushName || 'Inconnu';
+                    console.log(chalk.green(`[ViewOnce] 🔓 Extraction triggered by Owner reply to ${ctxInfo?.stanzaId} (${result.media.type})`));
 
-            // 3. Get from Cache (Fallback/Full Data)
-            const cached = ctxInfo.stanzaId ? messageCache.get(ctxInfo.stanzaId) : null;
-            let finalContent = null;
-            let pushNameStr = msg.pushName || 'Inconnu';
+                    const myPrivateJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
+                    const caption = `🔓 *ViewOnce Extracted*\n👤 *Source:* ${pushNameStr}\n📂 *Type:* ${result.media.type}`;
+                    const payload = viewOnce.buildMediaPayload({ media: result.media, buffer: result.buffer, caption });
+                    await sock.sendMessage(myPrivateJid, payload);
 
-            if (isVOStub) {
-                // Primary: VO stub is valid
-                if (qContent.viewOnceMessage) finalContent = qContent.viewOnceMessage.message;
-                else if (qContent.viewOnceMessageV2) finalContent = qContent.viewOnceMessageV2.message;
-                else if (qContent.viewOnceMessageV2Extension) finalContent = qContent.viewOnceMessageV2Extension.message;
-            } else if (qContent.imageMessage || qContent.videoMessage || qContent.audioMessage) {
-                // Fallback 1: Baileys sometimes strips the VO wrapper in quoted stubs
-                finalContent = qContent;
-            } else if (cached) {
-                // Fallback 2: Look in the pre-cached full message
-                let cMsg = cached.message;
-                if (cMsg.ephemeralMessage) cMsg = cMsg.ephemeralMessage.message;
-                const cVO = cMsg.viewOnceMessage || cMsg.viewOnceMessageV2 || cMsg.viewOnceMessageV2Extension;
-                if (cVO) {
-                    finalContent = cVO.message;
-                    pushNameStr = cached.pushName || pushNameStr;
-                    console.log(chalk.gray(`[ViewOnce] Using cached VO for ${ctxInfo.stanzaId}`));
-                } else if (cMsg.imageMessage || cMsg.videoMessage || cMsg.audioMessage) {
-                    finalContent = cMsg;
-                    pushNameStr = cached.pushName || pushNameStr;
-                    console.log(chalk.gray(`[ViewOnce] Using cached direct media for ${ctxInfo.stanzaId}`));
+                    console.log(chalk.green(`[ViewOnce] ✅ Successfully sent to ${myPrivateJid}`));
+                    await sock.sendMessage(remoteJid, { react: { text: "🔓", key: msg.key } });
                 }
-            }
-
-            if (finalContent) {
-                const mediaTypeKey = Object.keys(finalContent).find(k => k.includes('Message'));
-                if (mediaTypeKey) {
-                    console.log(chalk.green(`[ViewOnce] 🔓 Extraction triggered by Owner reply (Trigger: ${text}) to ${ctxInfo.stanzaId}`));
-                    try {
-                        const type = mediaTypeKey.replace('Message', '');
-                        const mediaData = finalContent[mediaTypeKey];
-
-                        const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-                        const stream = await downloadContentFromMessage(mediaData, type);
-                        let buffer = Buffer.from([]);
-                        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-
-                        const myPrivateJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-                        const caption = `🔓 *ViewOnce Extracted*\n👤 *Source:* ${pushNameStr}\n📂 *Type:* ${type}`;
-
-                        if (type === 'image') await sock.sendMessage(myPrivateJid, { image: buffer, caption });
-                        else if (type === 'video') await sock.sendMessage(myPrivateJid, { video: buffer, caption });
-                        else if (type === 'audio') await sock.sendMessage(myPrivateJid, { audio: buffer, mimetype: 'audio/mp4', ptt: true });
-
-                        console.log(chalk.green(`[ViewOnce] ✅ Successfully sent to ${myPrivateJid}`));
-                        // Feedback on the original chat
-                        await sock.sendMessage(remoteJid, { react: { text: "🔓", key: msg.key } });
-                    } catch (err) {
-                        console.error(chalk.red("[ViewOnce Erreur]:"), err.message);
-                    }
-                }
+            } catch (err) {
+                console.error(chalk.red("[ViewOnce Erreur]:"), err.message);
             }
         }
 
@@ -693,26 +691,6 @@ async function startBot() {
                 return;
             }
         }
-
-        // Cache all messages for Antidelete extraction
-        // Limit cache size to 2000 messages to save memory
-        if (msg.message && !msg.message.protocolMessage) {
-            antideletePool.set(msg.key.id, msg);
-            if (antideletePool.size > 2000) {
-                const firstKey = antideletePool.keys().next().value;
-                antideletePool.delete(firstKey);
-            }
-        }
-
-        // Cache ViewOnce messages for reaction extraction (Support Ephemeral)
-        const realMsg = msg.message?.ephemeralMessage?.message || msg.message;
-        const isVOmsg = realMsg?.viewOnceMessage || realMsg?.viewOnceMessageV2 || realMsg?.viewOnceMessageV2Extension;
-        if (isVOmsg) {
-            console.log(chalk.cyan(`[Cache] Caching ViewOnce message: ${msg.key.id}`));
-            messageCache.set(msg.key.id, msg);
-            setTimeout(() => messageCache.delete(msg.key.id), 24 * 60 * 60 * 1000); // 24h cache
-        }
-
 
 
         // --- MINI-GAME HANDLER (Passive) ---
@@ -856,7 +834,7 @@ async function startBot() {
             if (!command) {
                 console.log(`[CMD] Inconnue: ${commandName} (from ${msgSenderClean}, jid=${remoteJid})`);
                 // Suggestion (anti-spam: 15s par chat)
-                const canSuggest = (botMode !== 'private' || isFromOwner) && (!bannedUsers.has(msgSenderClean) || isFromOwner);
+                const canSuggest = !bannedUsers.has(msgSenderClean) || isFromOwner;
                 if (canSuggest && commandName && /^[a-z0-9_-]{2,20}$/i.test(commandName)) {
                     const k = `unknown:${remoteJid}`;
                     const now = Date.now();
@@ -869,11 +847,9 @@ async function startBot() {
             }
 
             if (command) {
-                // Mode / access control
-                if (botMode === 'private' && !isFromOwner) {
-                    console.log(`[CMD] Ignored ${commandName}: bot en mode privé (sender=${msgSenderClean}, fromMe=${msg.key.fromMe}, isOwner=${isFromOwner}, jid=${remoteJid})`);
-                    return;
-                }
+                // Tous les modes (public/private) permettent l'usage des commandes.
+                // Les restrictions restent : ALLOWED_CHATS, bannissement, adminOnly, premiumOnly,
+                // commandes désactivées/dangereuses et anti-spam.
                 if (bannedUsers.has(msgSenderClean) && !isFromOwner) {
                     console.log(`[CMD] Ignored ${commandName}: sender banni (${msgSenderClean})`);
                     return;
@@ -973,8 +949,25 @@ async function startBot() {
     // --- ANTIDELETE (Update Detection) ---
     sock.ev.on("messages.update", async (updates) => {
         for (const update of updates) {
+            // Certains messages view-once arrivent en stub puis sont complétés via messages.update
+            const updatedMsg = update.update?.message;
+            if (updatedMsg && viewOnce.isViewOnceMessage(updatedMsg)) {
+                const media = viewOnce.getMediaFromContent(updatedMsg);
+                if (media && viewOnce.hasDownloadData(media.data)) {
+                    const existing = antideletePool.get(update.key.id);
+                    const enriched = {
+                        key: update.key,
+                        message: updatedMsg,
+                        pushName: existing?.pushName,
+                    };
+                    messageCache.set(update.key.id, enriched);
+                    if (existing) existing.message = updatedMsg;
+                    console.log(chalk.cyan(`[ViewOnce] Média complété par update: ${update.key.id}`));
+                }
+            }
+
             // Support for various Baileys deletion notification structures
-            const proto = update.update?.message?.protocolMessage || update.update?.protocolMessage;
+            const proto = updatedMsg?.protocolMessage || update.update?.protocolMessage;
 
             if (proto?.type === 0 || proto?.type === 5) {
                 const jid = update.key.remoteJid;
@@ -1033,55 +1026,42 @@ async function startBot() {
         }
     });
 
-    const { downloadContentFromMessage } = require('@whiskeysockets/baileys');
-
     // Reaction Handler for ViewOnce Extraction (Incognito)
     sock.ev.on("messages.reaction", async (reactions) => {
-        const cleanJid = (jid) => jid ? jid.split(':')[0].split('@')[0] : "";
-
         for (const reaction of reactions) {
             const { key } = reaction;
 
             // SECURITY: Only extraction if the reactor is the Owner
             const reactor = reaction.key.fromMe ? sock.user.id : (reaction.key.participant || reaction.key.remoteJid);
-            const reactorClean = cleanJid(reactor);
-            const isOwnerCheck = reaction.key.fromMe || isOwner(reaction.key.participant || reaction.key.remoteJid);
+            if (!reaction.key.fromMe && !isOwner(reactor)) continue;
 
-            if (!isOwnerCheck) continue;
+            const archivedMsg = messageCache.get(key.id) || antideletePool.get(key.id);
+            if (!archivedMsg || !viewOnce.isViewOnceMessage(archivedMsg.message)) continue;
 
-            const archivedMsg = messageCache.get(key.id);
-            if (archivedMsg) {
-                let content = archivedMsg.message;
-                if (content.ephemeralMessage) content = content.ephemeralMessage.message;
-                const viewOnce = content?.viewOnceMessage || content?.viewOnceMessageV2 || content?.viewOnceMessageV2Extension;
+            console.log(`[ViewOnce] Owner extraction trigger (Reaction) for ${key.id}`);
+            try {
+                const result = await viewOnce.extractViewOnceMedia({
+                    sock,
+                    quotedMessage: archivedMsg.message,
+                    stanzaId: key.id,
+                    messageCache,
+                    antideletePool,
+                    strictViewOnce: true,
+                });
 
-                if (viewOnce) {
-                    console.log(`[ViewOnce] Owner extraction trigger (Reaction) for ${key.id}`);
-                    try {
-                        const viewOnceContent = viewOnce.message;
-                        const mediaType = Object.keys(viewOnceContent).find(k => k.includes('Message'));
-                        if (!mediaType) return;
-
-                        const mediaData = viewOnceContent[mediaType];
-                        const stream = await downloadContentFromMessage(mediaData, mediaType.replace('Message', ''));
-                        let buffer = Buffer.from([]);
-                        for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-
-                        const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-                        const caption = `🔓 *ViewOnce Extracted* (From: ${archivedMsg.pushName || 'Inconnu'})`;
-                        const type = mediaType.replace('Message', '');
-                        const options = { jpegThumbnail: null };
-
-                        if (type === 'image') await sock.sendMessage(myJid, { image: buffer, caption }, options);
-                        else if (type === 'video') await sock.sendMessage(myJid, { video: buffer, caption }, options);
-                        else if (type === 'audio') await sock.sendMessage(myJid, { audio: buffer, mimetype: 'audio/mp4', ptt: true });
-
-                        // Feedback
-                        await sock.sendMessage(key.remoteJid, { react: { text: "🔓", key } });
-                    } catch (err) {
-                        console.error("[Incognito Reaction] Erreur :", err.message);
-                    }
+                if (!result.ok) {
+                    console.error(`[Incognito Reaction] Extraction impossible (${result.code}) pour ${key.id}`);
+                    continue;
                 }
+
+                const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
+                const caption = `🔓 *ViewOnce Extracted* (From: ${archivedMsg.pushName || 'Inconnu'})`;
+                await sock.sendMessage(myJid, viewOnce.buildMediaPayload({ media: result.media, buffer: result.buffer, caption }));
+
+                // Feedback discret
+                await sock.sendMessage(key.remoteJid, { react: { text: "🔓", key } });
+            } catch (err) {
+                console.error("[Incognito Reaction] Erreur :", err.message);
             }
         }
     });

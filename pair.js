@@ -56,15 +56,8 @@ router.get('/', async (req, res) => {
         const { state, saveCreds } = await useMultiFileAuthState(tempAuthFolder);
         const logger = pino({ level: "fatal" });
 
-        let version;
-        try {
-            const fetchResult = await fetchLatestBaileysVersion();
-            version = fetchResult.version;
-            console.log(`📦 [Pairing] Using fetched WA version: ${version}`);
-        } catch (e) {
-            version = [2, 3000, 1043857760];
-            console.log(`⚠️ [Pairing] Version fetch failed, using fallback: ${version}`);
-        }
+        const { getWaVersion } = require('./src/lib/waVersion');
+        const version = await getWaVersion((m) => console.log(`[Pairing] ${m}`));
 
         let Smd = makeWASocket({
             version,
@@ -103,16 +96,25 @@ router.get('/', async (req, res) => {
             try {
                 await delay(4500);
 
+                // Ne jamais sauvegarder une session non confirmée par WhatsApp (registered=false)
+                for (let i = 0; i < 20 && !state.creds.registered; i++) {
+                    await delay(500);
+                }
+                if (!state.creds.registered) {
+                    console.error("❌ [Pairing] Session non enregistrée côté WhatsApp (registered=false). Sauvegarde annulée, réessaie le pairing.");
+                    isSaved = false;
+                    return;
+                }
+                await saveCreds();
+
                 const sessionFolder = path.join(__dirname, 'session');
                 await fs.ensureDir(sessionFolder);
 
-                const tempCreds = path.join(tempAuthFolder, 'creds.json');
-                if (fs.existsSync(tempCreds)) {
-                    await fs.copy(tempCreds, path.join(sessionFolder, 'creds.json'));
-                    await fs.copy(tempCreds, path.join(__dirname, 'creds.json'));
-                }
+                const credsJson = JSON.stringify(state.creds, null, 2);
+                await fs.writeFile(path.join(sessionFolder, 'creds.json'), credsJson);
+                await fs.writeFile(path.join(__dirname, 'creds.json'), credsJson);
 
-                await fs.copy(tempAuthFolder, sessionFolder);
+                await fs.copy(tempAuthFolder, sessionFolder, { overwrite: true, filter: src => !src.endsWith('creds.json') });
                 console.log("✅ [Pairing] Session sauvegardée to ./session folder!");
 
                 try {

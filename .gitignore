@@ -31,3 +31,5 @@ verify-commands.js
 mon-general-bot-log-export-*.json
 settings.json
 temp_bin/
+backups/
+auth_info_baileys/

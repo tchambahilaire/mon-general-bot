@@ -23,6 +23,7 @@ jobs:
       - name: Syntax check (main files)
         run: |
           node --check index.js
+          node --check auth.js
           node --check pair.js
           node --check database.js
           node --check logger.js

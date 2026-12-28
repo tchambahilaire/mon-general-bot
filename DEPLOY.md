@@ -6,13 +6,24 @@ Ce bot peut être hébergé sur un VPS, via Docker / Docker Compose, ou sur Rend
 
 - `BOT_NAME=Mon General Bot`
 - `BOT_PREFIX=!`
-- `BOT_MODE=public` (`public` ou `private`)
+- `BOT_MODE=private` (`private` = toi seul, `public` = ouvert)
 - `OWNER_NUMBER=237XXXXXXXXX` (format international, sans `+`)
+- `WEB_PASSWORD=<mot de passe fort, >= 12 caractères>` (**obligatoire**, protège le web + le pairing)
 - `GROQ_API_KEY=...` (optionnel, seulement pour l'IA)
 - `ENABLE_DANGEROUS_COMMANDS=false`
 - `PORT=10000` (ou le port fourni par la plateforme)
 
+Générer `WEB_PASSWORD` :
+```bash
+node -e "console.log(require('crypto').randomBytes(24).toString('base64url'))"
+```
+
 Variables utiles (optionnelles) :
+- `WEB_SESSION_SECRET=` (secret de signature du cookie, défaut `WEB_PASSWORD`)
+- `ALLOWED_IPS=` (ex: `82.64.1.2,192.168.1.0/24` — limite les IP autorisées à `/login`, `/qr`, `/pair`)
+- `TRUST_PROXY=true` (si derrière Render/reverse proxy, pour `ALLOWED_IPS`)
+- `FORCE_SECURE_COOKIES=true` (cookie `Secure` forcé)
+- `ALLOWED_CHATS=` (ex: `237XXXXXXXXX@s.whatsapp.net` — ignore tout autre chat WhatsApp)
 - `OWNER_IDS=` (IDs/LIDs owner supplémentaires, séparés par virgules)
 - `COMMAND_COOLDOWN_MS=2500`
 - `RATE_LIMIT_WINDOW_MS=10000`
@@ -68,7 +79,7 @@ docker run -d --name mon-general-bot \
   mon-general-bot
 ```
 
-Puis ouvre `http://localhost:10000` pour scanner le QR / faire le pairing.
+Puis ouvre `http://localhost:10000`, entre `WEB_PASSWORD` (défini dans `.env`), et scanne le QR / fais le pairing.
 
 ## 3) Docker Compose
 
@@ -103,10 +114,30 @@ Le fichier `docker-compose.yml` monte déjà :
 
 ## Après déploiement
 
-1. Ouvre l'URL du service
-2. Va sur `/qr` ou `/pair`
-3. Connecte WhatsApp
-4. Vérifie `/health` (`OK`) et `/ping`
+1. Ouvre l'URL du service → page `/login`
+2. Entre `WEB_PASSWORD`
+3. Va sur `/qr` ou `/pair` et connecte **ton** WhatsApp uniquement
+4. Vérifie `/health` (`OK`)
+
+> ⚠️ Sans `WEB_PASSWORD`, l'interface web et le pairing sont bloqués par sécurité : personne ne peut prendre le contrôle du bot via une URL publique.
+
+## Sauvegarde avant redéploiement
+
+Les fichiers privés sont ignorés par Git : avant de déplacer ou réinstaller le bot, fais une sauvegarde :
+
+```bash
+./backup.sh
+# -> backups/backup-YYYYMMDD-HHMMSS.tar.gz (.env, session/, bot.db, settings.json si présents)
+```
+
+Sur la nouvelle machine, après avoir copié l'archive et le code :
+
+```bash
+./backup.sh restore backups/backup-YYYYMMDD-HHMMSS.tar.gz
+npm start
+```
+
+Le dossier `backups/` est lui-même ignoré par Git et Docker.
 
 ## Notes
 
