@@ -369,3 +369,4 @@ MIT
 - [DEPLOY.md](DEPLOY.md) — déploiement détaillé (VPS, Docker, Render)
 - [QUICKSTART.md](QUICKSTART.md) — démarrage rapide
 - [KEEP_ALIVE.md](KEEP_ALIVE.md) — maintien en ligne sur Render
+# Telegram-bot
